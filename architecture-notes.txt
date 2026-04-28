@@ -1,0 +1,262 @@
+========================================================
+  CONTENT BROADCASTING SYSTEM — ARCHITECTURE NOTES
+========================================================
+
+Author: Backend Developer
+Stack: Node.js (Express) + PostgreSQL + JWT
+
+
+────────────────────────────────────────────────────────
+1. AUTHENTICATION & RBAC FLOW
+────────────────────────────────────────────────────────
+
+JWT (JSON Web Tokens) are used for stateless authentication.
+
+Flow:
+  1. User POSTs credentials to /api/auth/login
+  2. Server validates credentials, compares bcrypt hash
+  3. On success, signs a JWT containing { id, role } with HS256
+  4. Client stores token and sends it as: Authorization: Bearer <token>
+  5. authenticate middleware (auth.middleware.js) verifies token on every protected route
+  6. authorize(...roles) middleware checks req.user.role against allowed roles
+
+Roles:
+  - principal: Can view all content, approve/reject
+  - teacher:   Can upload content, view own content
+
+Enforcement:
+  - Every private route uses: authenticate + authorize('role')
+  - Public endpoints (broadcast) need no auth
+  - Sensitive fields (password_hash) are never returned in responses
+
+Token expiry: 7 days (configurable via JWT_EXPIRES_IN env var)
+
+
+────────────────────────────────────────────────────────
+2. SUBJECT-BASED SYSTEM DESIGN
+────────────────────────────────────────────────────────
+
+Each teacher can have multiple subjects. Each subject is independent.
+
+Structure:
+  content_slots: one row per (teacher_id, subject) pair
+  content_schedule: maps content → slot with rotation_order + duration
+
+When a teacher uploads content with start_time/end_time:
+  → System auto-creates a content_slot for that teacher+subject (if not exists)
+  → Adds a content_schedule entry with the next rotation_order
+
+This allows:
+  - Teacher A → Maths slot → items [A1, A2, A3] rotating every 5 min
+  - Teacher A → Science slot → items [S1, S2] rotating every 10 min
+  - Teacher B → Maths slot → completely independent rotation
+
+Subject names are stored lowercase and compared case-insensitively.
+
+
+────────────────────────────────────────────────────────
+3. UPLOAD HANDLING APPROACH
+────────────────────────────────────────────────────────
+
+Library: multer (disk storage)
+
+Validations enforced:
+  - File type: JPG, JPEG, PNG, GIF only (checked via mimetype AND extension)
+  - File size: max 10MB (configurable via MAX_FILE_SIZE env var)
+  - Title + Subject: required fields validated before multer runs
+
+Storage structure:
+  src/uploads/<subject>/<teacher_id>-<timestamp>-<random>.<ext>
+
+File URL served as:
+  /uploads/<subject>/<filename>   (via express.static)
+
+Stored in DB:
+  - file_url: public URL path
+  - file_path: absolute server path (for server-side operations)
+  - file_type: MIME type
+  - file_size: bytes
+
+Bonus extension: S3 upload can be added by replacing DiskStorage
+with a custom multer-s3 storage engine.
+
+
+────────────────────────────────────────────────────────
+4. APPROVAL WORKFLOW DESIGN
+────────────────────────────────────────────────────────
+
+Content Lifecycle:
+  uploaded → pending → approved
+                    ↘ rejected (with reason)
+
+Business rules:
+  - Only principal can approve or reject
+  - Content must be in 'pending' state to be reviewed
+  - Rejections require a non-empty reason
+  - Approved_by + approved_at are recorded on approval
+  - Rejected content shows rejection_reason to the teacher
+
+API:
+  PATCH /api/content/:id/review
+  Body: { "status": "approved" | "rejected", "rejection_reason": "..." }
+
+Even after approval, content is only LIVE if:
+  - start_time <= now <= end_time  (time window check)
+  - Content exists in content_schedule (rotation slot)
+
+
+────────────────────────────────────────────────────────
+5. SCHEDULING / ROTATION LOGIC (CORE)
+────────────────────────────────────────────────────────
+
+Key insight: We do NOT use cron jobs or background workers.
+Instead, we compute the active content on every request using
+deterministic math based on the current timestamp.
+
+Algorithm (scheduler.util.js → getActiveContentFromSchedule):
+
+  Step 1: Filter schedule items to those that are:
+          - status = 'approved'
+          - start_time <= now <= end_time (within time window)
+
+  Step 2: Calculate total cycle duration (sum of all durations in ms)
+
+  Step 3: Compute position in cycle:
+          positionInCycle = Date.now() % totalCycleMs
+
+  Step 4: Walk through items in rotation_order, accumulating duration.
+          When positionInCycle falls within an item's range → that's the active item.
+
+Example:
+  Items: [A: 5min, B: 5min, C: 5min]
+  totalCycle = 15 min = 900,000ms
+
+  If positionInCycle = 650,000ms (≈ 10.8 min)
+    → A covers 0–299,999ms
+    → B covers 300,000–599,999ms
+    → C covers 600,000–899,999ms  ← ACTIVE
+
+Why this approach:
+  - Stateless: no need to store "current index" in DB
+  - Consistent: any server replica computes the same result at the same time
+  - Zero infrastructure: no Redis, no cron required (Redis is bonus)
+  - Self-correcting: if items expire (end_time passes), they drop out automatically
+
+Edge cases handled:
+  - No items → return null → "No content available"
+  - All items outside time window → return null
+  - Single item → always returned if within window
+  - totalCycle = 0 → return null (safety check)
+
+
+────────────────────────────────────────────────────────
+6. DATABASE DESIGN DECISIONS
+────────────────────────────────────────────────────────
+
+Tables:
+  users           — all users with role enum
+  content         — content items with full lifecycle fields
+  content_slots   — one slot per (teacher, subject) pair; UNIQUE constraint
+  content_schedule— rotation entries linking content → slot
+
+Key decisions:
+  - UUIDs as primary keys (gen_random_uuid) for security and scalability
+  - Soft approval via status column + approved_at timestamp
+  - start_time / end_time on content (teacher-controlled scheduling)
+  - rotation_duration on content (default 5 min); also stored in schedule
+  - Indexes on: content.uploaded_by, content.status, content.subject,
+                content_slots.teacher_id, content_schedule.content_id
+  - Cascade deletes: content and schedule entries cascade from user deletion
+  - UNIQUE(teacher_id, subject) on content_slots prevents duplicate slots
+  - UNIQUE(slot_id, rotation_order) on schedule with ON CONFLICT DO UPDATE
+    allows re-assignment of rotation slots without errors
+
+
+────────────────────────────────────────────────────────
+7. FOLDER STRUCTURE
+────────────────────────────────────────────────────────
+
+src/
+  app.js               → Express app entry point
+  config/
+    db.js              → PostgreSQL pool
+    migrate.js         → DDL migration script
+    seed.js            → Default user seeder
+  controllers/
+    auth.controller.js
+    content.controller.js
+    broadcast.controller.js
+  routes/
+    auth.routes.js
+    content.routes.js
+    broadcast.routes.js
+  services/
+    auth.service.js      → Business logic: login/register
+    content.service.js   → Upload, approval, listing
+    broadcast.service.js → Live content determination
+  middlewares/
+    auth.middleware.js       → JWT verify + RBAC
+    upload.middleware.js     → Multer config + error handling
+    validation.middleware.js → Request body validators
+    rateLimit.middleware.js  → express-rate-limit configs
+  models/
+    user.model.js
+    content.model.js
+    schedule.model.js
+  utils/
+    jwt.util.js         → Sign / verify tokens
+    response.util.js    → Consistent JSON response helpers
+    scheduler.util.js   → Rotation algorithm
+  uploads/              → Local file storage (gitignored)
+
+
+────────────────────────────────────────────────────────
+8. MIDDLEWARE USAGE
+────────────────────────────────────────────────────────
+
+authenticate     → Verifies JWT, attaches req.user
+authorize(role)  → Checks req.user.role
+upload.single()  → Multer; handles file parsing + validation
+handleUploadError→ Translates multer errors to JSON responses
+validateXxx      → Body validation; short-circuits with 400 on fail
+generalLimiter   → 100 req / 15 min globally
+broadcastLimiter → 60 req / min on public broadcast endpoint
+authLimiter      → 10 req / 15 min on login endpoint
+
+
+────────────────────────────────────────────────────────
+9. SCALABILITY APPROACH
+────────────────────────────────────────────────────────
+
+Current (MVP):
+  - Stateless server: any number of instances can run behind a load balancer
+  - Rotation is computed per-request (no shared state needed)
+  - PostgreSQL connection pooling via `pg` Pool
+
+Bonus features implemented:
+  - Rate limiting (express-rate-limit) — protects public API
+  - Pagination on all list endpoints
+
+Next steps for production scale:
+  - Redis caching:
+      Cache /content/live/:teacherId for 30–60 seconds
+      Invalidate on approval or content change
+      Use redis.setex(key, ttl, JSON.stringify(result))
+
+  - Message queue (Bull / BullMQ):
+      Queue approval notifications to teachers via email/push
+      Offload file processing (resize, thumbnail generation)
+
+  - S3 / CDN:
+      Replace local multer storage with multer-s3
+      Serve files via CloudFront for global low latency
+
+  - Read replica:
+      Route GET queries to read replica
+      Write queries (upload, approve) to primary
+
+  - Database indexing:
+      Already implemented on hot query paths
+      Could add partial index: WHERE status = 'approved'
+
+========================================================
