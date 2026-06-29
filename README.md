@@ -1,4 +1,4 @@
-# 📡 Content Broadcasting System !
+# 📡 Content Broadcasting System
 
 A backend system for broadcasting educational content from teachers to students, with principal approval workflows.
 
